@@ -154,12 +154,15 @@ public class VolumeHiddenFilesReconciliationTest {
     }
 
     @Test
-    @Config(sdk = 28)
+    @Config(sdk = 30)
     public void staggeredWakeKeepsSecondDriveVisibleUntilAndroidConfirmsItIsOffline() {
         String driveA = "/storage/USB_1";
         String driveB = "/storage/USBX1";
         insertRow(10, driveA + "/first.mkv", 0);
+        long expiredHiddenTime = System.currentTimeMillis() / 1000 - 31L * 24 * 3600;
         insertRow(11, driveB + "/second.mkv", 0);
+        database.execSQL("UPDATE files_import SET volume_hidden=? WHERE _id=11",
+                new Object[] { expiredHiddenTime });
         database.execSQL("UPDATE files SET Archos_traktSeen=1 WHERE _id=11");
         ExtStorageManager storage = mock(ExtStorageManager.class);
         when(storage.getExtUsbStorages()).thenReturn(Collections.singletonList(driveA));
@@ -178,11 +181,18 @@ public class VolumeHiddenFilesReconciliationTest {
                 importer.updateVolumeHiddenStatesByPath("10");
                 assertEquals(1L, queryLong("SELECT count(*) FROM files WHERE _id=11"
                         + " AND volume_hidden=0 AND Archos_traktSeen=1"));
+                VideoStoreImportImpl.purgeExpiredHiddenFiles(resolver);
+                assertEquals("unavailable media must not be purged during a transient unknown state",
+                        1L, rowCount(11));
 
                 setExternalStorageState(new File(driveB), Environment.MEDIA_UNMOUNTED);
                 importer.updateVolumeHiddenStatesByPath("10");
-                assertTrue(queryLong("SELECT volume_hidden FROM files WHERE _id=11") > 0);
+                assertEquals(1L, queryLong("SELECT count(*) FROM files WHERE _id=11"
+                        + " AND volume_hidden=0 AND Archos_traktSeen=1"));
                 assertEquals(0L, queryLong("SELECT volume_hidden FROM files WHERE _id=10"));
+                VideoStoreImportImpl.purgeExpiredHiddenFiles(resolver);
+                assertEquals("offline media must not be purged after its hidden flag is cleared",
+                        1L, rowCount(11));
 
                 // A subsequent import sees both disks, even if the mount broadcast was missed.
                 setExternalStorageState(new File(driveB), Environment.MEDIA_MOUNTED);
@@ -197,16 +207,19 @@ public class VolumeHiddenFilesReconciliationTest {
     }
 
     @Test
-    public void ejectOnlyHidesFilesOnTheNamedVolume() {
+    @Config(sdk = 30)
+    public void unmountRestoresOnlyFilesFromTheNamedVolume() {
         String drive = "/storage/usb_1";
         insertRow(10, drive + "/movie.mkv", 0);
         insertRow(11, drive + "0/movie.mkv", 0);
         insertRow(12, "/storage/usbX1/movie.mkv", 0);
+        database.execSQL("UPDATE files_import SET volume_hidden=12345 WHERE _id IN (10,11,12)");
 
-        assertEquals(1, VideoStoreImportImpl.hideFilesFromVolumes(resolver,
-                Collections.singletonList(drive), 12345L));
-        assertEquals(12345L, queryLong("SELECT volume_hidden FROM files WHERE _id=10"));
-        assertEquals(2L, queryLong("SELECT count(*) FROM files WHERE _id IN (11,12) AND volume_hidden=0"));
+        assertEquals(1, VideoStoreImportImpl.unhideFilesFromUnmountedVolumes(resolver,
+                Collections.singletonList(drive)));
+        assertEquals(0L, queryLong("SELECT volume_hidden FROM files WHERE _id=10"));
+        assertEquals(2L, queryLong("SELECT count(*) FROM files WHERE _id IN (11,12)"
+                + " AND volume_hidden=12345"));
     }
 
     @Test

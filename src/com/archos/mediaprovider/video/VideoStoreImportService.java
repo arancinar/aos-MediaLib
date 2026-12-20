@@ -428,9 +428,9 @@ public class VideoStoreImportService extends Service implements Handler.Callback
                 if (!mCleanupCalled) mHandler.obtainMessage(MESSAGE_KILL, DONT_KILL_SELF, msg.arg2).sendToTarget();
                 break;
             case MESSAGE_HIDE_VOLUME:
-                if (log.isDebugEnabled()) log.debug("handleMessage: MESSAGE_HIDE_VOLUME storageId={}", msg.arg2);
-                if (VideoStoreImportImpl.hideFilesFromVolumes(getContentResolver(),
-                        Collections.singletonList((String) msg.obj), System.currentTimeMillis() / 1000) > 0) {
+                if (log.isDebugEnabled()) log.debug("handleMessage: MESSAGE_HIDE_VOLUME keep catalog rows visible for {}", msg.obj);
+                if (VideoStoreImportImpl.unhideFilesFromUnmountedVolumes(getContentResolver(),
+                        Collections.singletonList((String) msg.obj)) > 0) {
                     getContentResolver().notifyChange(VideoStore.ALL_CONTENT_URI, null);
                 }
                 break;

@@ -1662,14 +1662,18 @@ public class VideoStoreImportImpl {
      */
     private void updateVolumeHiddenStates(String existingFiles) {
         if (mCancellation.isCanceled()) return;
-        purgeExpiredHiddenFiles(mCr, mContext, mCancellation);
-        if (mCancellation.isCanceled()) return;
-
         if (!remoteProjectionHasStorageId()) {
             // Post-Android P: Use path-based volume detection
             updateVolumeHiddenStatesByPath(existingFiles);
-            return;
+        } else {
+            String primaryPath = Environment.getExternalStorageDirectory().getPath();
+            List<String> mountedPaths = getMountedVolumePaths(primaryPath,
+                    ExtStorageManager.getExtStorageManager());
+            unhideFilesFromUnmountedVolumes(mCr, getUnavailableVolumePaths(mountedPaths));
         }
+        if (mCancellation.isCanceled()) return;
+        purgeExpiredHiddenFiles(mCr, mContext, mCancellation);
+        if (mCancellation.isCanceled() || !remoteProjectionHasStorageId()) return;
 
         Set<Integer> mountedStorageIds = getMountedReadableStorageIds();
         if (mountedStorageIds.isEmpty()) {
@@ -1897,35 +1901,18 @@ public class VideoStoreImportImpl {
         return sb.toString();
     }
 
-    /**
-     * Post-Android P: Hide files from unmounted volumes, unhide files from mounted volumes
-     * Enhanced with recent mount detection for aggressive deletion of missing files
-     */
+    /** Reconcile media visibility without treating an unmounted removable volume as deletion. */
     void updateVolumeHiddenStatesByPath(String existingFiles) {
         ExtStorageManager storageManager = ExtStorageManager.getExtStorageManager();
-        List<String> mountedVolumePaths = new ArrayList<>();
-        List<String> unmountedVolumePaths = new ArrayList<>();
+        String primaryPath = Environment.getExternalStorageDirectory().getPath();
+        List<String> mountedVolumePaths = getMountedVolumePaths(primaryPath, storageManager);
+        List<String> unmountedVolumePaths = getUnavailableVolumePaths(mountedVolumePaths);
         List<String> recentlyMountedVolumePaths = new ArrayList<>();
 
-        // Check primary storage
-        String primaryPath = Environment.getExternalStorageDirectory().getPath();
-        String primaryState = Environment.getExternalStorageState();
-        if (isMountedReadable(primaryState)) {
-            mountedVolumePaths.add(primaryPath);
-            // Primary storage is rarely unmounted, so don't check for recent mount
-        } else if (VolumeState.isConfirmedOffline(primaryPath)) {
-            unmountedVolumePaths.add(primaryPath);
-        }
-
-        Set<String> removable = collectDiscoveredRemovableStoragePaths(primaryPath,
-                storageManager.getExtSdcards(), storageManager.getExtUsbStorages(), storageManager.getExtOtherStorages());
-        for (String path : removable) {
-            mountedVolumePaths.add(path);
+        for (String path : mountedVolumePaths) {
+            if (primaryPath.equals(path)) continue;
             if (wasVolumeRecentlyHidden(path)) recentlyMountedVolumePaths.add(path);
         }
-
-        // Also check for volumes in database that are no longer mounted (e.g., USB removed while app was in background)
-        checkDatabaseForUnmountedVolumes(mountedVolumePaths, unmountedVolumePaths);
 
         if (log.isDebugEnabled()) log.debug("updateVolumeHiddenStatesByPath: mounted={}, unmounted={}, recentlyMounted={}",
                   mountedVolumePaths, unmountedVolumePaths, recentlyMountedVolumePaths);
@@ -1933,9 +1920,10 @@ public class VideoStoreImportImpl {
 
         long now = System.currentTimeMillis() / 1000;
 
-        // Hide files from unmounted volumes
+        // Keep catalog rows visible while a removable volume is offline. The files cannot be
+        // checked until the volume is mounted again.
         if (!unmountedVolumePaths.isEmpty()) {
-            hideFilesFromVolumes(mCr, unmountedVolumePaths, now);
+            unhideFilesFromUnmountedVolumes(mCr, unmountedVolumePaths);
         }
 
         // Unhide files from mounted volumes, but only those MediaStore currently confirms are
@@ -1961,14 +1949,33 @@ public class VideoStoreImportImpl {
         }
     }
 
+    private List<String> getMountedVolumePaths(String primaryPath,
+            ExtStorageManager storageManager) {
+        List<String> mounted = new ArrayList<>();
+        if (isMountedReadable(Environment.getExternalStorageState())) mounted.add(primaryPath);
+        mounted.addAll(collectDiscoveredRemovableStoragePaths(primaryPath,
+                storageManager.getExtSdcards(), storageManager.getExtUsbStorages(),
+                storageManager.getExtOtherStorages()));
+        return mounted;
+    }
 
-    static int hideFilesFromVolumes(ContentResolver cr, List<String> volumePaths, long timestamp) {
-        if (volumePaths.isEmpty()) return 0;
+    private List<String> getUnavailableVolumePaths(List<String> mountedVolumePaths) {
+        List<String> unavailable = new ArrayList<>();
+        checkDatabaseForUnavailableVolumes(mountedVolumePaths, unavailable);
+        return unavailable;
+    }
+
+    static int unhideFilesFromUnmountedVolumes(ContentResolver cr, List<String> volumePaths) {
+        if (volumePaths == null || volumePaths.isEmpty()) return 0;
 
         ContentValues cv = new ContentValues();
-        cv.put("volume_hidden", timestamp);
-        String where = "volume_hidden = 0 AND " + volumePathSelection(volumePaths);
-        return cr.update(VideoStoreInternal.FILES_IMPORT, cv, where, null);
+        cv.put("volume_hidden", 0);
+        String where = "volume_hidden != 0 AND " + volumePathSelection(volumePaths);
+        int unhidden = cr.update(VideoStoreInternal.FILES_IMPORT, cv, where, null);
+        if (log.isDebugEnabled()) {
+            log.debug("unhideFilesFromUnmountedVolumes: unhidden {} files from offline volumes", unhidden);
+        }
+        return unhidden;
     }
 
     // Match a literal directory prefix. Mount names can contain SQL LIKE wildcards.
@@ -1993,10 +2000,11 @@ public class VideoStoreImportImpl {
         if (log.isDebugEnabled()) log.debug("unhideFilesFromVolumes: unhidden {} files from mounted volumes", unhidden);
     }
 
-    private void checkDatabaseForUnmountedVolumes(List<String> mountedVolumePaths, List<String> unmountedVolumePaths) {
+    private void checkDatabaseForUnavailableVolumes(List<String> mountedVolumePaths,
+            List<String> unavailableVolumePaths) {
         Set<String> candidates = new HashSet<>();
         try (Cursor c = mCr.query(VideoStoreInternal.FILES_IMPORT, new String[]{"DISTINCT _data"},
-                "volume_hidden = 0 AND _data LIKE '/storage/%'", null, null)) {
+                "_data LIKE '/storage/%'", null, null)) {
             if (c == null) return;
             while (c.moveToNext()) {
                 String path = getStoragePath(c.getString(0));
@@ -2007,9 +2015,8 @@ public class VideoStoreImportImpl {
             return;
         }
         candidates.removeAll(mountedVolumePaths);
-        candidates.removeAll(unmountedVolumePaths);
         for (String path : candidates) {
-            if (VolumeState.isConfirmedOffline(path)) unmountedVolumePaths.add(path);
+            if (!unavailableVolumePaths.contains(path)) unavailableVolumePaths.add(path);
         }
     }
 
